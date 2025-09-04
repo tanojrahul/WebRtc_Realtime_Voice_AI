@@ -1,0 +1,59 @@
+<!DOCTYPE html>
+<html>
+<head>
+  <meta charset="utf-8" />
+  <title>Realtime Voice AI WebRTC</title>
+  <style>
+    body { font-family: Arial, sans-serif; padding: 1rem; }
+    #log { white-space: pre-line; background:#111; color:#0f0; padding:0.5rem; height:200px; overflow:auto; }
+    button { margin-right: 0.5rem; }
+  </style>
+</head>
+<body>
+  <h1>Realtime Voice AI (WebRTC)</h1>
+  <button id="startBtn">Start Session</button>
+  <button id="stopBtn" disabled>Stop</button>
+  <div>
+    <audio id="remoteAudio" autoplay></audio>
+  </div>
+  <h3>Log</h3>
+  <div id="log"></div>
+<script>
+const logEl = document.getElementById('log');
+function log(msg){ logEl.textContent += msg + "\n"; logEl.scrollTop = logEl.scrollHeight; }
+
+let pc, localStream;
+
+async function start(){
+  pc = new RTCPeerConnection();
+  pc.onconnectionstatechange = () => log('State: '+pc.connectionState);
+  pc.ontrack = (e)=>{
+    log('Received remote track');
+    document.getElementById('remoteAudio').srcObject = e.streams[0];
+  };
+  localStream = await navigator.mediaDevices.getUserMedia({audio:true});
+  localStream.getAudioTracks().forEach(t=> pc.addTrack(t, localStream));
+
+  const offer = await pc.createOffer();
+  await pc.setLocalDescription(offer);
+  const resp = await fetch('http://localhost:8000/offer', {method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify({sdp: offer.sdp, type: offer.type})});
+  const answer = await resp.json();
+  await pc.setRemoteDescription(answer);
+  log('Session established');
+  document.getElementById('startBtn').disabled = true;
+  document.getElementById('stopBtn').disabled = false;
+}
+
+async function stop(){
+  if(pc){ pc.close(); pc=null; }
+  if(localStream){ localStream.getTracks().forEach(t=>t.stop()); }
+  document.getElementById('startBtn').disabled = false;
+  document.getElementById('stopBtn').disabled = true;
+  log('Stopped');
+}
+
+startBtn.onclick = start;
+stopBtn.onclick = stop;
+</script>
+</body>
+</html>
