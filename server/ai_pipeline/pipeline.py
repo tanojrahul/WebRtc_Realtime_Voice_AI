@@ -10,52 +10,62 @@ class AIPipeline:
 
     def __init__(self) -> None:
     # Queues
-        self._audio_queue: asyncio.Queue[bytes] = asyncio.Queue()
-        self._response_queue: asyncio.Queue[bytes] = asyncio.Queue()
-        self._processing_task = asyncio.create_task(self._process_loop())
+    self._audio_queue: asyncio.Queue[bytes] = asyncio.Queue()
+    self._response_queue: asyncio.Queue[bytes] = asyncio.Queue()
+    self._processing_task = asyncio.create_task(self._process_loop())
 
-        # Conversation memory
-        self._conversation: List[Tuple[str, str]] = []
+    # Conversation memory
+    self._conversation: List[Tuple[str, str]] = []
 
-        # Counters
-        self._current_audio_bytes = 0
+    # Counters / tracking
+    self._current_audio_bytes = 0
+    self._utterance_index = 0  # incremental id for debugging
 
-        # ASR (Whisper Telugu tiny)
-        self._asr_model_name = "vasista22/whisper-telugu-tiny"
-        self._asr_pipe = None  # set after load
-        self._asr_ready = asyncio.Event()
-        asyncio.create_task(self._load_asr())
+    # Duplicate / debouncing helpers
+    self._last_user_text: str | None = None
+    self._last_user_time: float | None = None
+    self._last_reply_text: str | None = None
+    self._last_pcm_hash: int | None = None
+    self._min_repeat_interval_sec = 2.0  # within this window, identical ASR text is ignored
+    self._min_edit_distance_ratio = 0.10  # if change <10% chars treat as same
+    self._beep_enabled = False  # set True to emit periodic progress tones
 
-        # LLM (Qwen)
-        self._llm_model_name = "Qwen/Qwen3-0.6B"
-        self._llm_tokenizer = None
-        self._llm_model = None
-        self._llm_ready = asyncio.Event()
-        self._llm_max_new_tokens = 256
-        self._llm_enable_thinking = True
-        asyncio.create_task(self._load_llm())
+    # ASR (Whisper Telugu tiny)
+    self._asr_model_name = "vasista22/whisper-telugu-tiny"
+    self._asr_pipe = None  # set after load
+    self._asr_ready = asyncio.Event()
+    asyncio.create_task(self._load_asr())
 
-        # TTS (MMS Telugu)
-        self._tts_model_name = "facebook/mms-tts-tel"
-        self._tts_tokenizer = None
-        self._tts_model = None
-        self._tts_ready = asyncio.Event()
-        asyncio.create_task(self._load_tts())
+    # LLM (Qwen)
+    self._llm_model_name = "Qwen/Qwen3-0.6B"
+    self._llm_tokenizer = None
+    self._llm_model = None
+    self._llm_ready = asyncio.Event()
+    self._llm_max_new_tokens = 256
+    self._llm_enable_thinking = True
+    asyncio.create_task(self._load_llm())
 
-        # Params
-        self._sample_rate = 16000
-        self._min_utterance_sec = 1.2
-        self._max_utterance_sec = 8.0
-        self._bytes_per_second = self._sample_rate * 2
+    # TTS (MMS Telugu)
+    self._tts_model_name = "facebook/mms-tts-tel"
+    self._tts_tokenizer = None
+    self._tts_model = None
+    self._tts_ready = asyncio.Event()
+    asyncio.create_task(self._load_tts())
 
-        # Utterance accumulation
-        self._utterance_buffer = bytearray()
-        self._utterance_start_bytes = 0
+    # Params
+    self._sample_rate = 16000
+    self._min_utterance_sec = 1.2
+    self._max_utterance_sec = 8.0
+    self._bytes_per_second = self._sample_rate * 2
 
-        # Naive pause detection
-        self._silence_bytes_accum = 0
-        self._silence_threshold = 150
-        self._required_silence_sec = 0.6
+    # Utterance accumulation
+    self._utterance_buffer = bytearray()
+    self._utterance_start_bytes = 0
+
+    # Naive pause detection
+    self._silence_bytes_accum = 0
+    self._silence_threshold = 150
+    self._required_silence_sec = 0.6
 
     # ---------------- Model Loading -----------------
     async def _load_asr(self) -> None:
@@ -161,17 +171,30 @@ class AIPipeline:
                 pcm = bytes(self._utterance_buffer)
                 self._utterance_buffer.clear()
                 self._silence_bytes_accum = 0
+                import zlib
+                pcm_hash = zlib.crc32(pcm)
                 user_text = await self._run_stt(pcm)
-                if user_text.strip():
-                    self._conversation.append(("user", user_text))
-                    reply_text = await self._run_llm(user_text)
-                    self._conversation.append(("assistant", reply_text))
-                    async for audio_bytes in self._run_tts_stream(reply_text):
-                        await self._response_queue.put(audio_bytes)
+                user_text = user_text.strip()
+                if user_text:
+                    if not self._is_duplicate_utterance(user_text, pcm_hash):
+                        self._utterance_index += 1
+                        print(f"[PIPE] Utterance {self._utterance_index}: '{user_text[:80]}'")
+                        self._conversation.append(("user", user_text))
+                        self._last_user_text = user_text
+                        self._last_user_time = asyncio.get_event_loop().time()
+                        self._last_pcm_hash = pcm_hash
+                        reply_text = await self._run_llm(user_text)
+                        self._last_reply_text = reply_text
+                        print(f"[PIPE] Reply {self._utterance_index}: '{reply_text[:80]}'")
+                        self._conversation.append(("assistant", reply_text))
+                        async for audio_bytes in self._run_tts_stream(reply_text):
+                            await self._response_queue.put(audio_bytes)
+                    else:
+                        print("[PIPE] Skipped duplicate utterance.")
 
-            if self._current_audio_bytes >= self._bytes_per_second:
+            if self._beep_enabled and self._current_audio_bytes >= self._bytes_per_second:
                 self._current_audio_bytes = 0
-                await self._response_queue.put(self._gen_tone(0.12, 523.25))
+                await self._response_queue.put(self._gen_tone(0.08, 880.0))
 
     # ---------------- STT / LLM / TTS -----------------
     async def _run_stt(self, pcm_bytes: bytes) -> str:
@@ -237,6 +260,8 @@ class AIPipeline:
                 do_sample=True,
                 top_p=0.9,
                 temperature=0.8,
+                repetition_penalty=1.12,
+                no_repeat_ngram_size=4,
             )
 
         outputs = await asyncio.to_thread(_generate)
@@ -245,6 +270,63 @@ class AIPipeline:
         if '</think>' in text:
             text = text.split('</think>', 1)[-1].strip()
         return text or "(empty reply)"
+
+    # ---------------- Duplicate Detection -------------
+    def _is_duplicate_utterance(self, new_text: str, new_pcm_hash: int | None) -> bool:
+        """Heuristic duplicate check to avoid re-answering same ASR text.
+
+        Rules:
+            1. If exact match & within _min_repeat_interval_sec -> duplicate.
+            2. If small edit distance ratio (< threshold) & within window -> duplicate.
+            3. If raw PCM hash identical within window -> duplicate.
+        """
+        if not new_text:
+            return True
+        if self._last_user_text is None:
+            return False
+        loop_time = asyncio.get_event_loop().time()
+        if self._last_user_time is not None and (loop_time - self._last_user_time) > self._min_repeat_interval_sec:
+            return False
+
+        # PCM identical quick path
+        if new_pcm_hash is not None and self._last_pcm_hash is not None and new_pcm_hash == self._last_pcm_hash:
+            return True
+
+        # Exact text match quick path
+        if new_text == self._last_user_text:
+            return True
+
+        # Normalized (case + whitespace)
+        a = " ".join(self._last_user_text.lower().split())
+        b = " ".join(new_text.lower().split())
+        if a == b:
+            return True
+
+        # Character based edit distance (Levenshtein) simplified (O(n*m) small strings) but limited to first 120 chars
+        a_lim, b_lim = a[:120], b[:120]
+        if not a_lim or not b_lim:
+            return False
+        # dynamic programming
+        da, db = len(a_lim), len(b_lim)
+        if abs(da - db) / max(da, db) > (1 - self._min_edit_distance_ratio):
+            # length differs a lot -> new
+            return False
+        dp = list(range(db + 1))
+        for i in range(1, da + 1):
+            prev = dp[0]
+            dp[0] = i
+            for j in range(1, db + 1):
+                cur = dp[j]
+                cost = 0 if a_lim[i - 1] == b_lim[j - 1] else 1
+                dp[j] = min(
+                    dp[j] + 1,      # deletion
+                    dp[j - 1] + 1,  # insertion
+                    prev + cost,    # substitution
+                )
+                prev = cur
+        dist = dp[-1]
+        ratio = dist / max(da, db)
+        return ratio < self._min_edit_distance_ratio
 
     async def _run_tts_stream(self, text: str) -> AsyncGenerator[bytes, None]:
         # Use real TTS if loaded; else fallback to tones.
