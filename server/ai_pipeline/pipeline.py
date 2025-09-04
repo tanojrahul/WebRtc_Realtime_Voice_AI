@@ -4,6 +4,11 @@ import numpy as np
 from transformers import pipeline as hf_pipeline
 from .prompts import build_qwen_messages, build_fallback_reply
 
+try:  # Optional dependency: WhisperX for VAD-based filtering
+    import whisperx  # type: ignore
+except Exception:
+    whisperx = None  # graceful fallback
+
 
 class AIPipeline:
     """High-level orchestrator for streaming STT -> LLM -> TTS."""
@@ -35,6 +40,12 @@ class AIPipeline:
     self._asr_pipe = None  # set after load
     self._asr_ready = asyncio.Event()
     asyncio.create_task(self._load_asr())
+
+    # VAD (WhisperX Silero) for noise filtering
+    self._enable_vad_filter = True
+    self._vad_model = None
+    self._vad_ready = asyncio.Event()
+    asyncio.create_task(self._load_vad())
 
     # LLM (Qwen)
     self._llm_model_name = "Qwen/Qwen3-0.6B"
@@ -77,6 +88,25 @@ class AIPipeline:
             )
         finally:
             self._asr_ready.set()
+
+    async def _load_vad(self) -> None:
+        """Load WhisperX VAD (Silero) model if library available.
+
+        This enables filtering out non-speech regions before ASR to reduce
+        background noise / silence being transcribed.
+        """
+        if not self._enable_vad_filter or whisperx is None:
+            self._vad_ready.set()
+            return
+        try:
+            # device cpu for now (GPU would be faster if available)
+            self._vad_model = whisperx.load_vad_model(device="cpu")
+            print("[VAD] WhisperX VAD model loaded")
+        except Exception as e:
+            print(f"[VAD] Failed to load WhisperX VAD: {e}")
+            self._vad_model = None
+        finally:
+            self._vad_ready.set()
 
     async def _load_llm(self) -> None:
         """Load primary LLM with graceful fallback.
@@ -173,7 +203,12 @@ class AIPipeline:
                 self._silence_bytes_accum = 0
                 import zlib
                 pcm_hash = zlib.crc32(pcm)
-                user_text = await self._run_stt(pcm)
+                # Filter utterance via VAD (drop non-speech) before STT
+                filtered_pcm = await self._filter_speech(pcm)
+                if filtered_pcm is None:  # noise-only, skip
+                    user_text = ""
+                else:
+                    user_text = await self._run_stt(filtered_pcm)
                 user_text = user_text.strip()
                 if user_text:
                     if not self._is_duplicate_utterance(user_text, pcm_hash):
@@ -385,3 +420,43 @@ class AIPipeline:
             s = int(0.18 * 32767 * math.sin(2 * math.pi * freq * i / sr))
             buf += struct.pack('<h', s)
         return bytes(buf)
+
+    # ---------------- Audio Filtering (VAD) -----------------
+    async def _filter_speech(self, pcm: bytes) -> bytes | None:
+        """Return only speech regions from pcm using WhisperX VAD.
+
+        If VAD unavailable or disabled, returns original pcm.
+        If VAD finds no speech, returns None (caller can decide fallback).
+        """
+        if not pcm or not self._enable_vad_filter or whisperx is None:
+            return pcm
+        await self._vad_ready.wait()
+        if self._vad_model is None:
+            return pcm
+        try:
+            audio = np.frombuffer(pcm, dtype=np.int16).astype('float32') / 32768.0
+            # get_speech_timestamps returns list of dict with 'start','end' (in samples)
+            speech_ts = whisperx.vad.get_speech_timestamps(
+                audio,
+                self._vad_model,
+                sampling_rate=self._sample_rate,
+                visualize=False,
+            )
+            if not speech_ts:
+                return None
+            speech_parts = []
+            for seg in speech_ts:
+                start, end = seg['start'], seg['end']
+                # safety bounds
+                start = max(0, min(len(audio), start))
+                end = max(start, min(len(audio), end))
+                speech_parts.append(audio[start:end])
+            if not speech_parts:
+                return None
+            concat = np.concatenate(speech_parts)
+            # back to int16
+            pcm16 = np.clip(concat * 32767, -32768, 32767).astype(np.int16)
+            return pcm16.tobytes()
+        except Exception as e:
+            print(f"[VAD] Filtering error, using original audio: {e}")
+            return pcm
