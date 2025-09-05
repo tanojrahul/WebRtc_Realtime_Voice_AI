@@ -15,68 +15,68 @@ class AIPipeline:
 
     def __init__(self) -> None:
     # Queues
-    self._audio_queue: asyncio.Queue[bytes] = asyncio.Queue()
-    self._response_queue: asyncio.Queue[bytes] = asyncio.Queue()
-    self._processing_task = asyncio.create_task(self._process_loop())
+        self._audio_queue: asyncio.Queue[bytes] = asyncio.Queue()
+        self._response_queue: asyncio.Queue[bytes] = asyncio.Queue()
+        self._processing_task = asyncio.create_task(self._process_loop())
 
-    # Conversation memory
-    self._conversation: List[Tuple[str, str]] = []
+        # Conversation memory
+        self._conversation: List[Tuple[str, str]] = []
 
-    # Counters / tracking
-    self._current_audio_bytes = 0
-    self._utterance_index = 0  # incremental id for debugging
+        # Counters / tracking
+        self._current_audio_bytes = 0
+        self._utterance_index = 0  # incremental id for debugging
 
-    # Duplicate / debouncing helpers
-    self._last_user_text: str | None = None
-    self._last_user_time: float | None = None
-    self._last_reply_text: str | None = None
-    self._last_pcm_hash: int | None = None
-    self._min_repeat_interval_sec = 2.0  # within this window, identical ASR text is ignored
-    self._min_edit_distance_ratio = 0.10  # if change <10% chars treat as same
-    self._beep_enabled = False  # set True to emit periodic progress tones
+        # Duplicate / debouncing helpers
+        self._last_user_text: str | None = None
+        self._last_user_time: float | None = None
+        self._last_reply_text: str | None = None
+        self._last_pcm_hash: int | None = None
+        self._min_repeat_interval_sec = 2.0  # within this window, identical ASR text is ignored
+        self._min_edit_distance_ratio = 0.10  # if change <10% chars treat as same
+        self._beep_enabled = False  # set True to emit periodic progress tones
 
-    # ASR (Whisper Telugu tiny)
-    self._asr_model_name = "vasista22/whisper-telugu-tiny"
-    self._asr_pipe = None  # set after load
-    self._asr_ready = asyncio.Event()
-    asyncio.create_task(self._load_asr())
+        # ASR (Whisper Telugu tiny)
+        self._asr_model_name = "vasista22/whisper-telugu-tiny"
+        self._asr_pipe = None  # set after load
+        self._asr_ready = asyncio.Event()
+        asyncio.create_task(self._load_asr())
 
-    # VAD (WhisperX Silero) for noise filtering
-    self._enable_vad_filter = True
-    self._vad_model = None
-    self._vad_ready = asyncio.Event()
-    asyncio.create_task(self._load_vad())
+        # VAD (WhisperX Silero) for noise filtering
+        self._enable_vad_filter = True
+        self._vad_model = None
+        self._vad_ready = asyncio.Event()
+        asyncio.create_task(self._load_vad())
 
-    # LLM (Qwen)
-    self._llm_model_name = "Qwen/Qwen3-0.6B"
-    self._llm_tokenizer = None
-    self._llm_model = None
-    self._llm_ready = asyncio.Event()
-    self._llm_max_new_tokens = 256
-    self._llm_enable_thinking = True
-    asyncio.create_task(self._load_llm())
+        # LLM (Qwen)
+        self._llm_model_name = "Qwen/Qwen3-0.6B"
+        self._llm_tokenizer = None
+        self._llm_model = None
+        self._llm_ready = asyncio.Event()
+        self._llm_max_new_tokens = 256
+        self._llm_enable_thinking = True
+        asyncio.create_task(self._load_llm())
 
-    # TTS (MMS Telugu)
-    self._tts_model_name = "facebook/mms-tts-tel"
-    self._tts_tokenizer = None
-    self._tts_model = None
-    self._tts_ready = asyncio.Event()
-    asyncio.create_task(self._load_tts())
+        # TTS (MMS Telugu)
+        self._tts_model_name = "facebook/mms-tts-tel"
+        self._tts_tokenizer = None
+        self._tts_model = None
+        self._tts_ready = asyncio.Event()
+        asyncio.create_task(self._load_tts())
 
-    # Params
-    self._sample_rate = 16000
-    self._min_utterance_sec = 1.2
-    self._max_utterance_sec = 8.0
-    self._bytes_per_second = self._sample_rate * 2
+        # Params
+        self._sample_rate = 16000
+        self._min_utterance_sec = 1.2
+        self._max_utterance_sec = 8.0
+        self._bytes_per_second = self._sample_rate * 2
 
-    # Utterance accumulation
-    self._utterance_buffer = bytearray()
-    self._utterance_start_bytes = 0
+        # Utterance accumulation
+        self._utterance_buffer = bytearray()
+        self._utterance_start_bytes = 0
 
-    # Naive pause detection
-    self._silence_bytes_accum = 0
-    self._silence_threshold = 150
-    self._required_silence_sec = 0.6
+        # Naive pause detection
+        self._silence_bytes_accum = 0
+        self._silence_threshold = 150
+        self._required_silence_sec = 0.6
 
     # ---------------- Model Loading -----------------
     async def _load_asr(self) -> None:
