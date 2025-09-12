@@ -12,7 +12,7 @@ const ConversationPanel = ({ conversation, isVisible }) => {
   };
 
   const getMessageIcon = (role) => {
-    switch (role) {
+    switch (role) { 
       case "user":
         return <User size={16} className="message-icon user" />;
       case "assistant":

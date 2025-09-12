@@ -11,10 +11,22 @@ except Exception:
 
 
 class AIPipeline:
-    """High-level orchestrator for streaming STT -> LLM -> TTS."""
+    """High-level orchestrator for streaming STT -> LLM -> TTS.
 
-    def __init__(self) -> None:
-    # Queues
+    New (configurable) parameters:
+        asr_model_name: Optional override for ASR model (env: AI_ASR_MODEL)
+        asr_language: Optional language hint for Whisper models (env: AI_ASR_LANG)
+            e.g. "english", "te", "hi". If None, let model auto-detect.
+    """
+
+    def __init__(
+        self,
+        *,
+        asr_model_name: str | None = None,
+        asr_language: str | None = None,
+    ) -> None:
+        import os
+        # Queues
         self._audio_queue: asyncio.Queue[bytes] = asyncio.Queue()
         self._response_queue: asyncio.Queue[bytes] = asyncio.Queue()
         self._processing_task = asyncio.create_task(self._process_loop())
@@ -34,9 +46,11 @@ class AIPipeline:
         self._min_repeat_interval_sec = 2.0  # within this window, identical ASR text is ignored
         self._min_edit_distance_ratio = 0.10  # if change <10% chars treat as same
         self._beep_enabled = False  # set True to emit periodic progress tones
-
-        # ASR (Whisper Telugu tiny)
-        self._asr_model_name = "vasista22/whisper-telugu-tiny"
+        # ASR (default previously Telugu tiny). Allow override.
+        env_asr_model = os.getenv("AI_ASR_MODEL")
+        self._asr_model_name = asr_model_name or env_asr_model or "vasista22/whisper-telugu-tiny"
+        env_asr_lang = os.getenv("AI_ASR_LANG")
+        self._asr_language = asr_language or env_asr_lang  # can be None
         self._asr_pipe = None  # set after load
         self._asr_ready = asyncio.Event()
         asyncio.create_task(self._load_asr())
@@ -81,11 +95,17 @@ class AIPipeline:
     # ---------------- Model Loading -----------------
     async def _load_asr(self) -> None:
         try:
-            self._asr_pipe = hf_pipeline(
-                "automatic-speech-recognition",
-                model=self._asr_model_name,
-                device="cpu",
-            )
+            params = {
+                "task": "automatic-speech-recognition",
+                "model": self._asr_model_name,
+                "device": "cpu",
+            }
+            
+            # Some older transformers wants pipeline(task=, model=). Use hf_pipeline alias kept imported.
+            self._asr_pipe = hf_pipeline(**params)
+            print(f"[ASR] Loaded model: {self._asr_model_name}")
+        except Exception as e:
+            print(f"[ASR Load Error] {e}")
         finally:
             self._asr_ready.set()
 
@@ -240,8 +260,20 @@ class AIPipeline:
             return "(ASR load failed)"
         audio_np = np.frombuffer(pcm_bytes, dtype=np.int16).astype(np.float32) / 32768.0
 
-        def _do_asr():
-            return self._asr_pipe(audio_np, chunk_length_s=None)
+        # Auto language hint heuristic: if user likely spoke ASCII-heavy text but
+        # current model is Telugu-specific, suggest English to model when possible.
+        language_hint = self._asr_language
+        if language_hint is None and 'telugu' in self._asr_model_name.lower():
+            # crude heuristic: if waveform amplitude distribution suggests speech and model is telugu
+            # but we can't easily know language—skip. Allow manual override instead.
+            pass
+
+        def _do_asr():  # executed in thread
+            kwargs = {"chunk_length_s": None}
+            if language_hint:
+                # HuggingFace whisper pipeline accepts generate_kwargs with language/task
+                kwargs["generate_kwargs"] = {"language": language_hint, "task": "transcribe"}
+            return self._asr_pipe(audio_np, **kwargs)
 
         result = await asyncio.to_thread(_do_asr)
         if isinstance(result, dict) and "text" in result:

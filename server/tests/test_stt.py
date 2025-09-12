@@ -45,8 +45,8 @@ def record_audio(duration: float, sample_rate: int = 16000) -> bytes:
     return pcm_bytes
 
 
-async def run_stt(pcm: bytes) -> str:
-    pipe = AIPipeline()
+async def run_stt(pcm: bytes, model: str | None, language: str | None) -> str:
+    pipe = AIPipeline(asr_model_name=model, asr_language=language)
     await pipe._asr_ready.wait()  # wait until ASR model is loaded
     try:
         text = await pipe._run_stt(pcm)
@@ -63,6 +63,8 @@ async def run_stt(pcm: bytes) -> str:
 async def main() -> None:
     parser = argparse.ArgumentParser(description="Test the STT stage of the pipeline")
     parser.add_argument('--seconds', type=float, default=5.0, help='Recording duration in seconds (default 5)')
+    parser.add_argument('--model', type=str, help='Override ASR model (e.g. openai/whisper-small)')
+    parser.add_argument('--language', type=str, help='Language hint for Whisper (e.g. english, te, hi)')
     args = parser.parse_args()
 
     # Graceful CTRL+C handling
@@ -77,7 +79,7 @@ async def main() -> None:
 
     pcm = record_audio(args.seconds)
     print("[STT TEST] Running transcription (this may take a moment)...")
-    text = await run_stt(pcm)
+    text = await run_stt(pcm, args.model, args.language)
     print("\n[STT TEST] Transcription Result:")
     print("--------------------------------")
     print(text)
